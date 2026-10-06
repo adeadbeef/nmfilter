@@ -40,25 +40,37 @@ static inline struct chunk *chunk_from_ip(ip_store *s, uint32_t ip_addr)
 	return &s->chunks[fmix32(ip_addr) & (s->nchunks - 1)];
 }
 
-#define binsearch(chunk, item, ip_addr, found, low, hi, mid) \
-	do { \
-		found = 0;					\
-		low = 0;					\
-		hi = chunk->size - 1;				\
-		while (low <= hi) {				\
-			mid = low + ((hi - low) / 2);		\
-			item = &chunk->items[mid]; 		\
-			if (item->ip == ip_addr) {		\
-				found = 1;			\
-				break;				\
-			}					\
-			if (item->ip > ip_addr) {		\
-				hi = mid - 1;			\
-			} else {				\
-				low = mid + 1;			\
-			}					\
-		}						\
-	} while (0);						\
+static inline int32_t binsearch(struct chunk *chunk, uint32_t ip_addr, int64_t *out_low, int64_t *out_hi, int64_t *out_mid)
+{
+	struct item *item;
+	int64_t low = 0;
+	int64_t hi = chunk->size - 1;
+	int64_t mid;
+
+	while (low <= hi) {
+		mid = low + ((hi - low) / 2);
+		item = &chunk->items[mid];
+		if (item->ip == ip_addr) {
+			*out_mid = mid;
+			return 1;
+		}
+		if (item->ip > ip_addr) {
+			hi = mid - 1;
+		} else {
+			low = mid + 1;
+		}
+	}
+
+	*out_mid = mid;
+
+	if (out_low != NULL)
+		*out_low = low;
+
+	if (out_hi != NULL)
+		*out_hi = hi;
+
+	return 0;
+}
 
 ip_store *ip_store_init(uint32_t chunk_size, uint32_t nchunks)
 {
@@ -131,9 +143,8 @@ void ip_store_increment(ip_store *s, uint32_t ip_addr, uint32_t inc)
 		return;
 	}
 
-	binsearch(chunk, item, ip_addr, found, low, hi, mid);
-
-	if (found) {
+	if (binsearch(chunk, ip_addr, &low, &hi, &mid)) {
+		item = &chunk->items[mid];
 		if (item->counter < UINT32_MAX)
 			if (((uint64_t)item->counter + (uint64_t)inc) <= UINT32_MAX)
 				item->counter += inc;
@@ -149,6 +160,7 @@ void ip_store_increment(ip_store *s, uint32_t ip_addr, uint32_t inc)
 		return;
 	}
 
+	item = &chunk->items[mid];
 	overwrite_next_item = 0;
 	if (item->ip < ip_addr) {
 		overwrite_next_item = 1;
@@ -172,19 +184,15 @@ void ip_store_increment(ip_store *s, uint32_t ip_addr, uint32_t inc)
 int64_t ip_store_lookup(ip_store *s, uint32_t ip_addr)
 {
 	struct item *item;
-	int64_t low;
-	int64_t hi;
 	int64_t mid;
-	uint32_t found;
 
 	struct chunk *chunk = chunk_from_ip(s, ip_addr);
 
 	if (chunk->size == 0)
 		return -1;
 
-	binsearch(chunk, item, ip_addr, found, low, hi, mid);
-
-	if (found) {
+	if (binsearch(chunk, ip_addr, NULL, NULL, &mid)) {
+		item = &chunk->items[mid];
 		return (int64_t)item->counter;
 	}
 
@@ -194,17 +202,13 @@ int64_t ip_store_lookup(ip_store *s, uint32_t ip_addr)
 int32_t ip_store_remove(ip_store *s, uint32_t ip_addr)
 {
 	struct item *item;
-	int64_t low;
-	int64_t hi;
 	int64_t mid;
-	uint32_t found;
 	size_t shift_size;
 
 	struct chunk *chunk = chunk_from_ip(s, ip_addr);
 
-	binsearch(chunk, item, ip_addr, found, low, hi, mid);
-
-	if (found) {
+	if (binsearch(chunk, ip_addr, NULL, NULL, &mid)) {
+		item = &chunk->items[mid];
 		item->counter = 0;
 		shift_size = &chunk->items[chunk->size] - item;
 		chunk->size--;
