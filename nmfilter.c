@@ -27,12 +27,13 @@
 #define NOTIFY_SOCKET_LISTEN_BACKLOG 64
 #define SECOND_MS 1000
 #define CLEANUP_INTERVAL 3
-#define BURST 1024
+#define BURST 1 << 16
 
 #define ETHERTYPE_IP_BE 0x8
 #define ETHERTYPE_ARP_BE 0x608
 
 static volatile sig_atomic_t stop = 0;
+static int T_COUNT_IP;
 
 struct nm_port {
 	struct nm_port *peer;
@@ -57,10 +58,9 @@ static inline int forward(nmfilter *nf, struct nm_port *port, int limit) {
 	uint32_t addr;
 	int absent;
 	khint_t key;
-	struct counter_info *info;
 	struct nm_desc *src = port->port;
 	struct nm_desc *dest = port->peer->port;
-	int j, k;
+	uint32_t j, k;
 	int si = src->first_rx_ring;
 	int di = dest->first_tx_ring;
 	int m;
@@ -101,6 +101,7 @@ static inline int forward(nmfilter *nf, struct nm_port *port, int limit) {
 			       rxring, rslot->buf_idx);
 
 			if (monitor) {
+				timing_start(nf->tctx, T_COUNT_IP);
 				eth = (struct ether_header *)pkt;
 
 				if (likely(eth->ether_type == ETHERTYPE_IP_BE)) {
@@ -116,6 +117,7 @@ static inline int forward(nmfilter *nf, struct nm_port *port, int limit) {
 
 					kh_val(nf->counters, key).counter++;
 				}
+				timing_end(nf->tctx, T_COUNT_IP);
 			}
 
 			struct netmap_slot *tslot =
@@ -151,13 +153,19 @@ static int kmod(int kq, int fd, short filter, int flags, void *ud)
 	return kevent(kq, &c, 1, NULL, 0, NULL);
 }
 
+static void ignore_signal(int sig)
+{
+	(void)sig;
+}
+
 void *notification_thread(void *arg)
 {
 	struct notify *info;
-	struct kevent ev[3];
+	struct kevent ev[NOTIFY_SOCKET_LISTEN_BACKLOG + 4];
 	struct sockaddr peer;
 	socklen_t peer_addr_len;
-	int conn;
+	int conn[NOTIFY_SOCKET_LISTEN_BACKLOG];
+	int conn_len;
 	uint32_t ip;
 	int nevt;
 	int kq;
@@ -165,7 +173,8 @@ void *notification_thread(void *arg)
 	info = arg;
 
 	kq = -1;
-	conn = -1;
+	memset(conn, -1, NOTIFY_SOCKET_LISTEN_BACKLOG);
+	conn_len = 0;
 
 	kq = kqueue();
 	if (kq == -1) {
@@ -180,48 +189,96 @@ void *notification_thread(void *arg)
 		goto err;
 	}
 
-	nevt = 2;
+	if (kmod(kq, SIGTERM, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, NULL) < 0) {
+		goto err;
+	}
+
+	if (kmod(kq, SIGINT, EVFILT_SIGNAL, EV_ADD | EV_ENABLE, NULL) < 0) {
+		goto err;
+	}
+
+	nevt = 4;
 
 	while (!stop) {
 		int n = kevent(kq, NULL, 0, ev, nevt, NULL);
 		if (n == -1) {
-			if (errno == EINTR)
-				continue;
-
 			perror("kevent wait");
 			goto err;
 		}
 
 		for (int i = 0; i < n; i++) {
+			if (ev[i].filter == EVFILT_SIGNAL) {
+				stop = 1;
+				break;
+			}
+
 			if (ev[i].udata == info->ip_queue) {
 				for (uint64_t j = 0; j < (uint64_t)ev[i].data; j++) {
 					if (ring_buffer_read(info->ip_queue, &ip) == 0) {
-						if (conn != -1 && send(conn, &ip, sizeof(ip), 0) == -1) {
-							perror("send");
-							goto err;
+						int s = 0;
+						for (size_t k = 0; s < conn_len && k < NOTIFY_SOCKET_LISTEN_BACKLOG; k++) {
+							if (conn[k] == -1)
+								continue;
+
+							s++;
+	   						if (send(conn[k], &ip, sizeof(ip), 0) == -1) {
+								printf("peer disconnected\n");
+								kmod(kq, conn[k], EVFILT_READ, EV_DELETE, &conn);
+								shutdown(conn[k], SHUT_RDWR);
+								close(conn[k]);
+								conn[k] = -1;
+								conn_len--;
+								nevt--;
+							}
 						}
 					}
 				}
 			} else if (ev[i].udata == &info->socket) {
-				conn = accept(info->socket, &peer, &peer_addr_len);
-				if (conn == -1) {
+				if (conn_len == NOTIFY_SOCKET_LISTEN_BACKLOG) {
+					continue;
+				}
+
+				int slot = -1;
+				for (size_t k = 0; k < NOTIFY_SOCKET_LISTEN_BACKLOG; k++) {
+					if (conn[k] == -1) {
+						slot = k;
+						break;
+					}
+				}
+
+				if (slot == -1) {
+					continue;
+				}
+
+				conn[slot] = accept(info->socket, &peer, &peer_addr_len);
+				if (conn[slot] == -1) {
 					perror("accept");
-					goto err;
+					continue;
 				}
 
 				printf("peer connected\n");
 
-				if (kmod(kq, conn, EVFILT_READ, EV_ADD | EV_ENABLE, &conn) < 0) {
+				if (kmod(kq, conn[slot], EVFILT_READ, EV_ADD | EV_ENABLE, &conn[slot]) < 0) {
 					perror("kmod");
-					goto err;
+					shutdown(conn[slot], SHUT_RDWR);
+					close(conn[slot]);
+					conn[slot] = -1;
+					continue;
 				}
 
-				nevt = 3;
+				conn_len++;
+				nevt++;
 			} else {
-				char buf[1];
-				if (recv(conn, &buf, 1, 0) == -1) {
-					perror("recv");
-					goto err;
+				int *entry = (int*)ev[i].udata;
+				int fd = *entry;
+				if (fd != -1 && ev[i].flags & EV_EOF) {
+					printf("peer disconnected\n");
+					kmod(kq, fd, EVFILT_READ, EV_DELETE, entry);
+					shutdown(fd, SHUT_RDWR);
+					close(fd);
+					*entry = -1;
+					conn_len--;
+					nevt--;
 				}
 			}
 		}
@@ -232,17 +289,14 @@ err:
 		close(kq);
 	}
 
-	if (conn != -1) {
-		shutdown(conn, SHUT_RDWR);
-		close(conn);
+	for (size_t k = 0; k < NOTIFY_SOCKET_LISTEN_BACKLOG; k++) {
+		if (conn[k] != -1) {
+			shutdown(conn[k], SHUT_RDWR);
+			close(conn[k]);
+		}
 	}
 
 	return NULL;
-}
-
-void ignore_signal(int sig)
-{
-	(void)sig;
 }
 
 int main(int argc, char *argv[])
@@ -264,7 +318,6 @@ int main(int argc, char *argv[])
 	uint32_t last_now_a;
 	uint32_t last_now_b;
 	uint32_t now;
-	uint32_t elapsed;
 	uint32_t addr;
 	uint32_t next_gen;
 	khint_t key;
@@ -400,13 +453,12 @@ int main(int argc, char *argv[])
 	nf->notify_queue = notify_chn;
 
 	timing_ctx_t *tctx = timing_init();
-	int T_NIC_PARSING = timing_register(tctx, "nic_pkt_parsing");
-	int T_NIC_DRAIN = timing_register(tctx, "nic_ring_drain");
-	int T_SIMD_SCAN = timing_register(tctx, "simd_scan");
-	int T_NIC_FORWARD = timing_register(tctx, "nic_forward_pkt");
-	int T_IOCTL_HOST = timing_register(tctx, "ioctl_host_tx");
-	int T_IOCTL_NIC = timing_register(tctx, "ioctl_nic_tx");
-	int T_HOST_DRAIN = timing_register(tctx, "host_ring_drain");
+	nf->tctx = tctx;
+	int T_NIC_READ = timing_register(tctx, "nic_read");
+	int T_NIC_WRITE = timing_register(tctx, "nic_write");
+	T_COUNT_IP = timing_register(tctx, "count_ip");
+	int T_THRESHOLD_CHECK = timing_register(tctx, "threshold_check");
+	int T_CLEANUP = timing_register(tctx, "cleanup");
 
 	last_now_a = last_now_b = now = now_ns() / 1000000;
 
@@ -427,13 +479,16 @@ int main(int argc, char *argv[])
 			struct nm_port *port = ev[i].udata;
 
 			if (ev[i].filter == EVFILT_READ) {
+				timing_start(tctx, T_NIC_READ);
 				int pending = forward(nf, port, BURST);
 				ioctl(port->peer->port->fd, NIOCTXSYNC, NULL);
 				if (pending) { /* let tx drain */
 					kmod(kq, port->port->fd, EVFILT_READ, EV_DISABLE, port);
 					kmod(kq, port->peer->port->fd, EVFILT_WRITE, EV_ENABLE, port->peer);
 				}
+				timing_end(tctx, T_NIC_READ);
 			} else {
+				timing_start(tctx, T_NIC_WRITE);
 				struct nm_port *src = port->peer;
 				int pending = forward(nf, src, BURST);
 				ioctl(port->port->fd, NIOCTXSYNC, NULL);
@@ -441,10 +496,12 @@ int main(int argc, char *argv[])
 					kmod(kq, port->port->fd, EVFILT_WRITE, EV_DISABLE, port);
 					kmod(kq, src->port->fd, EVFILT_READ, EV_ENABLE, src);
 				}
+				timing_end(tctx, T_NIC_WRITE);
 			}
 		}
 
 		if ((now - last_now_a) > SECOND_MS) {
+			timing_start(tctx, T_THRESHOLD_CHECK);
 			last_now_a = now;
 			next_gen = nf->generation + 1;
 			kh_foreach(nf->counters, key) {
@@ -460,10 +517,13 @@ int main(int argc, char *argv[])
 			}
 
 			nf->generation++;
+			timing_end(tctx, T_THRESHOLD_CHECK);
 		} else if ((now - last_now_b) > (SECOND_MS * CLEANUP_INTERVAL)) {
+			timing_start(tctx, T_CLEANUP);
 			last_now_b = now;
 			ip_counters_m_clear(nf->counters);
 			nf->generation = 0;
+			timing_end(tctx, T_CLEANUP);
 		}
 	}
 
