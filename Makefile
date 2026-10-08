@@ -1,4 +1,4 @@
-.PHONY: nmfilter
-nmfilter:
-	rm -f nmfilter
-	clang -g -O2 -Wall -Wextra -o nmfilter -I. -mavx2 nmfilter.c ring_buffer.c -lpthread
+CFLAGS := -O2 -mavx2 -Wall -Wextra -fPIE -fstack-protector-strong
+
+nmfilter: nmfilter.c ring_buffer.c
+	clang $(EXTRA_CFLAGS) $(CFLAGS) -o nmfilter -I. $^ -lpthread

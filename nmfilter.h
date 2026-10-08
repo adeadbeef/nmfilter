@@ -1,9 +1,10 @@
-#pragma once
-#include "timing.h"
+#ifndef _NMFILTER_H
+#define _NMFILTER_H
 #include <stdatomic.h>
 #include <netinet/ip.h>
 #include "vendor/khashl.h"
 #include "ring_buffer.h"
+#include "timing.h"
 
 struct counter_info {
 	uint32_t counter;
@@ -19,3 +20,5 @@ typedef struct {
 	uint32_t detection_threshold;
 	ring_buffer *notify_queue;
 } nmfilter;
+
+#endif // _NMFILTER_H

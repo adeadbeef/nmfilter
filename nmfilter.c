@@ -1,14 +1,11 @@
 #include "nmfilter.h"
 #include "timing.h"
 #include "vendor/khashl.h"
-#include <sys/socket.h>
 #define USE_EVENTFD
 #include "ring_buffer.h"
 
 #include <stdio.h>
-#include <stdatomic.h>
 #include <unistd.h>
-#include <limits.h>
 #include <signal.h>
 #include <sys/stat.h>
 #define NETMAP_WITH_LIBS
@@ -21,19 +18,25 @@
 #include <sys/event.h>
 #include <sys/sysctl.h>
 #include <sys/un.h>
+#include <sys/socket.h>
 
 #include <pthread.h>
 
-#define NOTIFY_SOCKET_LISTEN_BACKLOG 64
-#define SECOND_MS 1000
-#define CLEANUP_INTERVAL 3
-#define BURST 1 << 16
+#define DEFAULT_NOTIFY_LISTEN_BACKLOG 32
+#define DEFAULT_CLEANUP_INTERVAL 3
+#define DEFAULT_BURST 1 << 16
+#define DEFAULT_RING_BUFFER_SIZE 4096
+#define DEFAULT_DETECTION_INTERVAL 1
+#define DEFAULT_THRESHOLD 0
 
+#define SECOND_NS 1000000000
 #define ETHERTYPE_IP_BE 0x8
-#define ETHERTYPE_ARP_BE 0x608
 
 static volatile sig_atomic_t stop = 0;
+
+#ifdef DEBUG_PERF
 static int T_COUNT_IP;
+#endif // DEBUG_PERF
 
 struct nm_port {
 	struct nm_port *peer;
@@ -43,6 +46,7 @@ struct nm_port {
 
 struct notify {
 	int socket;
+	int32_t backlog;
 	ring_buffer *ip_queue;
 };
 
@@ -101,7 +105,9 @@ static inline int forward(nmfilter *nf, struct nm_port *port, int limit) {
 			       rxring, rslot->buf_idx);
 
 			if (monitor) {
+#ifdef DEBUG_PERF
 				timing_start(nf->tctx, T_COUNT_IP);
+#endif // DEBUG_PERF
 				eth = (struct ether_header *)pkt;
 
 				if (likely(eth->ether_type == ETHERTYPE_IP_BE)) {
@@ -117,7 +123,9 @@ static inline int forward(nmfilter *nf, struct nm_port *port, int limit) {
 
 					kh_val(nf->counters, key).counter++;
 				}
+#ifdef DEBUG_PERF
 				timing_end(nf->tctx, T_COUNT_IP);
+#endif // DEBUG_PERF
 			}
 
 			struct netmap_slot *tslot =
@@ -161,25 +169,31 @@ static void ignore_signal(int sig)
 void *notification_thread(void *arg)
 {
 	struct notify *info;
-	struct kevent ev[NOTIFY_SOCKET_LISTEN_BACKLOG + 4];
+	struct kevent *ev;
 	struct sockaddr peer;
 	socklen_t peer_addr_len;
-	int conn[NOTIFY_SOCKET_LISTEN_BACKLOG];
-	int conn_len;
+	int *conns;
+	int32_t conn_len;
 	uint32_t ip;
 	int nevt;
 	int kq;
 
 	info = arg;
-
 	kq = -1;
-	memset(conn, -1, NOTIFY_SOCKET_LISTEN_BACKLOG);
+	nevt = 4;
 	conn_len = 0;
 
-	kq = kqueue();
-	if (kq == -1) {
+	ev = malloc(sizeof(*ev)*info->backlog + 4);
+	if (ev == NULL)
 		goto err;
-	}
+
+	conns = malloc(sizeof(int)*info->backlog);
+	if (conns == NULL)
+		goto err;
+
+	kq = kqueue();
+	if (kq == -1)
+		goto err;
 
 	if (kmod(kq, ring_buffer_fd(info->ip_queue), EVFILT_READ, EV_ADD | EV_ENABLE, info->ip_queue) < 0) {
 		goto err;
@@ -197,7 +211,7 @@ void *notification_thread(void *arg)
 		goto err;
 	}
 
-	nevt = 4;
+	memset(conns, -1, sizeof(int)*info->backlog);
 
 	while (!stop) {
 		int n = kevent(kq, NULL, 0, ev, nevt, NULL);
@@ -216,17 +230,17 @@ void *notification_thread(void *arg)
 				for (uint64_t j = 0; j < (uint64_t)ev[i].data; j++) {
 					if (ring_buffer_read(info->ip_queue, &ip) == 0) {
 						int s = 0;
-						for (size_t k = 0; s < conn_len && k < NOTIFY_SOCKET_LISTEN_BACKLOG; k++) {
-							if (conn[k] == -1)
+						for (int32_t k = 0; s < conn_len && k < info->backlog; k++) {
+							if (conns[k] == -1)
 								continue;
 
 							s++;
-	   						if (send(conn[k], &ip, sizeof(ip), 0) == -1) {
+	   						if (send(conns[k], &ip, sizeof(ip), 0) == -1) {
 								printf("peer disconnected\n");
-								kmod(kq, conn[k], EVFILT_READ, EV_DELETE, &conn);
-								shutdown(conn[k], SHUT_RDWR);
-								close(conn[k]);
-								conn[k] = -1;
+								kmod(kq, conns[k], EVFILT_READ, EV_DELETE, &conns[k]);
+								shutdown(conns[k], SHUT_RDWR);
+								close(conns[k]);
+								conns[k] = -1;
 								conn_len--;
 								nevt--;
 							}
@@ -234,13 +248,13 @@ void *notification_thread(void *arg)
 					}
 				}
 			} else if (ev[i].udata == &info->socket) {
-				if (conn_len == NOTIFY_SOCKET_LISTEN_BACKLOG) {
+				if (conn_len == info->backlog) {
 					continue;
 				}
 
 				int slot = -1;
-				for (size_t k = 0; k < NOTIFY_SOCKET_LISTEN_BACKLOG; k++) {
-					if (conn[k] == -1) {
+				for (int32_t k = 0; k < info->backlog; k++) {
+					if (conns[k] == -1) {
 						slot = k;
 						break;
 					}
@@ -250,19 +264,19 @@ void *notification_thread(void *arg)
 					continue;
 				}
 
-				conn[slot] = accept(info->socket, &peer, &peer_addr_len);
-				if (conn[slot] == -1) {
+				conns[slot] = accept(info->socket, &peer, &peer_addr_len);
+				if (conns[slot] == -1) {
 					perror("accept");
 					continue;
 				}
 
 				printf("peer connected\n");
 
-				if (kmod(kq, conn[slot], EVFILT_READ, EV_ADD | EV_ENABLE, &conn[slot]) < 0) {
+				if (kmod(kq, conns[slot], EVFILT_READ, EV_ADD | EV_ENABLE, &conns[slot]) < 0) {
 					perror("kmod");
-					shutdown(conn[slot], SHUT_RDWR);
-					close(conn[slot]);
-					conn[slot] = -1;
+					shutdown(conns[slot], SHUT_RDWR);
+					close(conns[slot]);
+					conns[slot] = -1;
 					continue;
 				}
 
@@ -289,23 +303,33 @@ err:
 		close(kq);
 	}
 
-	for (size_t k = 0; k < NOTIFY_SOCKET_LISTEN_BACKLOG; k++) {
-		if (conn[k] != -1) {
-			shutdown(conn[k], SHUT_RDWR);
-			close(conn[k]);
+	for (int32_t k = 0; k < info->backlog; k++) {
+		if (conns[k] != -1) {
+			shutdown(conns[k], SHUT_RDWR);
+			close(conns[k]);
 		}
 	}
 
 	return NULL;
 }
 
+void show_help(const char *progname)
+{
+	fprintf(stderr, "usage: %s [-tbdclr] <iface> <sockpath>\n", progname);
+	fprintf(stderr, "\nrequired args:\n");
+	fprintf(stderr, "\t<iface>\t\tinterface name to bind netmap\n");
+	fprintf(stderr, "\t<sockpath>\tpath to unix socket to send notifications\n");
+	fprintf(stderr, "\noptional args:\n");
+	fprintf(stderr, "\t-t threshold\tdetection threshold. default: %d\n", DEFAULT_THRESHOLD);
+	fprintf(stderr, "\t-b burst\tmaximum forward packet burst. default: %d\n", DEFAULT_BURST);
+	fprintf(stderr, "\t-d detection_interval\ttime in seconds between detection. default: %d\n", DEFAULT_DETECTION_INTERVAL);
+	fprintf(stderr, "\t-c cleanup_interval\ttime in seconds between cleanup. default: %d\n", DEFAULT_CLEANUP_INTERVAL);
+	fprintf(stderr, "\t-l size\tlisten backlog of the unix server. default: %d\n", DEFAULT_NOTIFY_LISTEN_BACKLOG);
+	fprintf(stderr, "\t-r size\tring buffer size. default: %d\n", DEFAULT_RING_BUFFER_SIZE);
+}
+
 int main(int argc, char *argv[])
 {
-	if (argc < 3) {
-		fprintf(stderr, "usage: %s <interface> <socket>\n", argv[0]);
-		return 1;
-	}
-
 	nmfilter *nf = NULL;
 	struct nm_port nic;
 	struct nm_port host;
@@ -321,13 +345,90 @@ int main(int argc, char *argv[])
 	uint32_t addr;
 	uint32_t next_gen;
 	khint_t key;
+	int32_t rb_size;
+	uint32_t threshold;
+	uint32_t burst;
+	uint32_t cleanup_interval;
+	uint32_t detection_interval;
 	struct counter_info *info;
 	int sock = -1;
 	int kq = -1;
 	int rc = 1;
+	int opt;
 
-	iface = argv[1];
-	socket_path = argv[2];
+	detection_interval = DEFAULT_DETECTION_INTERVAL;
+	threshold = DEFAULT_THRESHOLD;
+	notify.backlog = DEFAULT_NOTIFY_LISTEN_BACKLOG;
+	rb_size = DEFAULT_RING_BUFFER_SIZE;
+	burst = DEFAULT_BURST;
+	cleanup_interval = DEFAULT_CLEANUP_INTERVAL;
+
+	while ((opt = getopt(argc, argv, "t:b:c:d:l:r:h")) != -1) {
+		switch (opt) {
+		case 't':
+			threshold = atoi(optarg);
+			if (threshold < 1) {
+				fprintf(stderr, "invalid threshold, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'b':
+			burst = atoi(optarg);
+			if (burst < 1) {
+				fprintf(stderr, "invalid burst, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'c':
+			cleanup_interval = atoi(optarg);
+			if (cleanup_interval < 1) {
+				fprintf(stderr, "invalid cleanup interval, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'd':
+			detection_interval = atoi(optarg);
+			if (detection_interval < 1) {
+				fprintf(stderr, "invalid detection interval, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'l':
+			notify.backlog = atoi(optarg);
+			if (notify.backlog < 1) {
+				fprintf(stderr, "invalid backlog, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'r':
+			rb_size = atoi(optarg);
+			if (rb_size < 1) {
+				fprintf(stderr, "invalid ring buffer size, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'h':
+		case '?':
+			show_help(argv[0]);
+			return 1;
+		default:
+			fprintf(stderr, "unknown flag %s\n\n", optarg);
+			show_help(argv[0]);
+			return 1;
+		}
+	}
+
+	if (argc - optind < 2) {
+		fprintf(stderr, "expected required args\n\n");
+		show_help(argv[0]);
+		return 1;
+	}
+
+	iface = argv[optind];
+	socket_path = argv[optind + 1];
+
+	detection_interval *= SECOND_NS;
+	cleanup_interval *= SECOND_NS;
 
 	sock = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (sock < 0) {
@@ -344,7 +445,7 @@ int main(int argc, char *argv[])
 		goto exit;
 	}
 
-	if (listen(sock, NOTIFY_SOCKET_LISTEN_BACKLOG) == -1) {
+	if (listen(sock, notify.backlog) == -1) {
 		perror("listen");
 		goto exit;
 	}
@@ -400,8 +501,7 @@ int main(int argc, char *argv[])
 	memset(nf, 0, sizeof(nmfilter));
 
 	nf->counters = ip_counters_init();
-
-	nf->detection_threshold = 0;
+	nf->detection_threshold = threshold;
 	
 	struct kevent ev[4];
 
@@ -436,7 +536,7 @@ int main(int argc, char *argv[])
 		goto exit;
 	}
 
-	notify_chn = ring_buffer_init(1 << 31, sizeof(uint32_t));
+	notify_chn = ring_buffer_init(rb_size, sizeof(uint32_t));
 	if (notify_chn == NULL) {
 		perror("ring_buffer_init");
 		goto exit;
@@ -452,6 +552,7 @@ int main(int argc, char *argv[])
 
 	nf->notify_queue = notify_chn;
 
+#ifdef DEBUG_PERF
 	timing_ctx_t *tctx = timing_init();
 	nf->tctx = tctx;
 	int T_NIC_READ = timing_register(tctx, "nic_read");
@@ -459,49 +560,57 @@ int main(int argc, char *argv[])
 	T_COUNT_IP = timing_register(tctx, "count_ip");
 	int T_THRESHOLD_CHECK = timing_register(tctx, "threshold_check");
 	int T_CLEANUP = timing_register(tctx, "cleanup");
+#endif // DEBUG_PERF
 
-	last_now_a = last_now_b = now = now_ns() / 1000000;
+	last_now_a = last_now_b = now = now_ns();
 
 	while (!stop) {
 		int n = kevent(kq, NULL, 0, ev, 4, NULL);
 		if (n == -1) {
-			if (errno == EINTR)
-				continue;
-
 			rc = -1;
 			perror("kevent wait");
 			goto exit;
 		}
 
-		now = now_ns() / 1000000;
+		now = now_ns();
 
 		for (int i = 0; i < n; i++) {
 			struct nm_port *port = ev[i].udata;
 
 			if (ev[i].filter == EVFILT_READ) {
+#ifdef DEBUG_PERF
 				timing_start(tctx, T_NIC_READ);
-				int pending = forward(nf, port, BURST);
+#endif // DEBUG_PERF
+				int pending = forward(nf, port, burst);
 				ioctl(port->peer->port->fd, NIOCTXSYNC, NULL);
 				if (pending) { /* let tx drain */
 					kmod(kq, port->port->fd, EVFILT_READ, EV_DISABLE, port);
 					kmod(kq, port->peer->port->fd, EVFILT_WRITE, EV_ENABLE, port->peer);
 				}
+#ifdef DEBUG_PERF
 				timing_end(tctx, T_NIC_READ);
+#endif // DEBUG_PERF
 			} else {
+#ifdef DEBUG_PERF
 				timing_start(tctx, T_NIC_WRITE);
+#endif // DEBUG_PERF
 				struct nm_port *src = port->peer;
-				int pending = forward(nf, src, BURST);
+				int pending = forward(nf, src, burst);
 				ioctl(port->port->fd, NIOCTXSYNC, NULL);
 				if (!pending) { /* can stop tx */
 					kmod(kq, port->port->fd, EVFILT_WRITE, EV_DISABLE, port);
 					kmod(kq, src->port->fd, EVFILT_READ, EV_ENABLE, src);
 				}
+#ifdef DEBUG_PERF
 				timing_end(tctx, T_NIC_WRITE);
+#endif // DEBUG_PERF
 			}
 		}
 
-		if ((now - last_now_a) > SECOND_MS) {
+		if ((now - last_now_a) > detection_interval) {
+#ifdef DEBUG_PERF
 			timing_start(tctx, T_THRESHOLD_CHECK);
+#endif // DEBUG_PERF
 			last_now_a = now;
 			next_gen = nf->generation + 1;
 			kh_foreach(nf->counters, key) {
@@ -517,13 +626,19 @@ int main(int argc, char *argv[])
 			}
 
 			nf->generation++;
+#ifdef DEBUG_PERF
 			timing_end(tctx, T_THRESHOLD_CHECK);
-		} else if ((now - last_now_b) > (SECOND_MS * CLEANUP_INTERVAL)) {
+#endif // DEBUG_PERF
+		} else if ((now - last_now_b) > cleanup_interval) {
+#ifdef DEBUG_PERF
 			timing_start(tctx, T_CLEANUP);
+#endif // DEBUG_PERF
 			last_now_b = now;
 			ip_counters_m_clear(nf->counters);
 			nf->generation = 0;
+#ifdef DEBUG_PERF
 			timing_end(tctx, T_CLEANUP);
+#endif // DEBUG_PERF
 		}
 	}
 
@@ -532,7 +647,9 @@ int main(int argc, char *argv[])
 		goto exit;
 	}
 
+#ifdef DEBUG_PERF
 	timing_print(tctx);
+#endif // DEBUG_PERF
 	rc = 0;
 
 exit:

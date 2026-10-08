@@ -25,7 +25,7 @@ typedef struct {
 static inline uint64_t now_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+    return ((uint64_t)ts.tv_sec << 30) + ts.tv_nsec;
 }
 
 static inline timing_ctx_t *timing_init(void) {
