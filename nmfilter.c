@@ -23,11 +23,14 @@
 #include <pthread.h>
 
 #define DEFAULT_NOTIFY_LISTEN_BACKLOG 32
-#define DEFAULT_CLEANUP_INTERVAL 3
+#define DEFAULT_PKTS_CLEANUP_INTERVAL 3
+#define DEFAULT_BYTES_CLEANUP_INTERVAL 60*60*12
 #define DEFAULT_BURST 1 << 16
 #define DEFAULT_RING_BUFFER_SIZE 4096
-#define DEFAULT_DETECTION_INTERVAL 1
-#define DEFAULT_THRESHOLD 0
+#define DEFAULT_PKTS_DETECTION_INTERVAL 1
+#define DEFAULT_BYTES_DETECTION_INTERVAL 60
+#define DEFAULT_PKTS_THRESHOLD 0
+#define DEFAULT_BYTES_THRESHOLD -1
 
 #define SECOND_NS 1000000000
 #define ETHERTYPE_IP_BE 0x8
@@ -41,7 +44,7 @@ static int T_COUNT_IP;
 struct nm_port {
 	struct nm_port *peer;
 	struct nm_desc *port;
-	uint32_t monitor;
+	enum fwd_direction direction;
 };
 
 struct notify {
@@ -61,14 +64,17 @@ static inline int forward(nmfilter *nf, struct nm_port *port, int limit) {
 	struct ether_header *eth;
 	uint32_t addr;
 	int absent;
-	khint_t key;
+	khint_t key, hash;
+	pkt_counters_t_m_bucket_t pkt_bucket;
+	bytes_counters_t_m_bucket_t bytes_bucket;
 	struct nm_desc *src = port->port;
 	struct nm_desc *dest = port->peer->port;
+	struct pkt_counter *pktc;
 	uint32_t j, k;
 	int si = src->first_rx_ring;
 	int di = dest->first_tx_ring;
 	int m;
-	uint32_t monitor = port->monitor;
+	char *pkt;
 
 	while (si <= src->last_rx_ring && di <= dest->last_tx_ring) {
 		struct netmap_ring *rxring =
@@ -101,31 +107,61 @@ static inline int forward(nmfilter *nf, struct nm_port *port, int limit) {
 			struct netmap_slot *rslot =
 				&rxring->slot[j];
 
-			char *pkt = NETMAP_BUF(
+			pkt = NETMAP_BUF(
 			       rxring, rslot->buf_idx);
 
-			if (monitor) {
+			if (port->direction == INBOUND) {
 #ifdef DEBUG_PERF
 				timing_start(nf->tctx, T_COUNT_IP);
 #endif // DEBUG_PERF
+
 				eth = (struct ether_header *)pkt;
 
 				if (likely(eth->ether_type == ETHERTYPE_IP_BE)) {
 					iph = (struct ip *)(pkt + sizeof(struct ether_header));
 					addr = iph->ip_src.s_addr;
 
-					key = ip_counters_get(nf->counters, addr);
-					if (key == kh_end(nf->counters))
-						key = ip_counters_put(
-							nf->counters,
-							addr,
+					hash = kh_hash_uint32(addr);
+
+					pkt_bucket.key = addr;
+					key = pkt_counters_m_getp_core(nf->pkts, &pkt_bucket, hash);
+					if (key == kh_end(nf->pkts))
+						key = pkt_counters_m_putp_core(
+							nf->pkts,
+							&pkt_bucket,
+							hash,
 							&absent);
 
-					kh_val(nf->counters, key).counter++;
-				}
+					pktc = &kh_val(nf->pkts, key);
+					if (likely(pktc->counter != UINT32_MAX)) {
+						pktc->counter++;
+					}
 #ifdef DEBUG_PERF
-				timing_end(nf->tctx, T_COUNT_IP);
+					timing_end(nf->tctx, T_COUNT_IP);
 #endif // DEBUG_PERF
+				}
+			} else if (nf->bytes_detection_threshold > 0) {
+				eth = (struct ether_header *)pkt;
+
+				if (likely(eth->ether_type == ETHERTYPE_IP_BE)) {
+					iph = (struct ip *)(pkt + sizeof(struct ether_header));
+					addr = iph->ip_dst.s_addr;
+
+					hash = kh_hash_uint32(addr);
+
+					bytes_bucket.key = addr;
+					key = bytes_counters_m_getp_core(nf->bytes, &bytes_bucket, hash);
+					if (key == kh_end(nf->bytes))
+						key = bytes_counters_m_putp_core(
+							nf->bytes,
+							&bytes_bucket,
+							hash,
+							&absent);
+
+					if (likely(kh_val(nf->bytes, key) <= UINT64_MAX - rslot->len)) {
+						kh_val(nf->bytes, key) += rslot->len;
+					}
+				}
 			}
 
 			struct netmap_slot *tslot =
@@ -315,15 +351,18 @@ err:
 
 void show_help(const char *progname)
 {
-	fprintf(stderr, "usage: %s [-tbdclr] <iface> <sockpath>\n", progname);
+	fprintf(stderr, "usage: %s [-tbsdnclr] <iface> <sockpath>\n", progname);
 	fprintf(stderr, "\nrequired args:\n");
 	fprintf(stderr, "\t<iface>\t\tinterface name to bind netmap\n");
 	fprintf(stderr, "\t<sockpath>\tpath to unix socket to send notifications\n");
 	fprintf(stderr, "\noptional args:\n");
-	fprintf(stderr, "\t-t threshold\tdetection threshold. default: %d\n", DEFAULT_THRESHOLD);
-	fprintf(stderr, "\t-b burst\tmaximum forward packet burst. default: %d\n", DEFAULT_BURST);
-	fprintf(stderr, "\t-d detection_interval\ttime in seconds between detection. default: %d\n", DEFAULT_DETECTION_INTERVAL);
-	fprintf(stderr, "\t-c cleanup_interval\ttime in seconds between cleanup. default: %d\n", DEFAULT_CLEANUP_INTERVAL);
+	fprintf(stderr, "\t-t threshold\tpackets detection threshold. default: %d\n", DEFAULT_PKTS_THRESHOLD);
+	fprintf(stderr, "\t-b threshold\tbytes detection threshold, disabled by default. default: %d\n", DEFAULT_PKTS_THRESHOLD);
+	fprintf(stderr, "\t-s burst\tmaximum forward packet burst. default: %d\n", DEFAULT_BURST);
+	fprintf(stderr, "\t-d detection_interval\ttime in seconds between packets detection. default: %d\n", DEFAULT_PKTS_DETECTION_INTERVAL);
+	fprintf(stderr, "\t-n detection_interval\ttime in seconds between bytes detection. default: %d\n", DEFAULT_BYTES_DETECTION_INTERVAL);
+	fprintf(stderr, "\t-c cleanup_interval\ttime in seconds between packets cleanup. default: %d\n", DEFAULT_PKTS_CLEANUP_INTERVAL);
+	fprintf(stderr, "\t-c cleanup_interval\ttime in seconds between bytes cleanup. default: %d\n", DEFAULT_BYTES_CLEANUP_INTERVAL);
 	fprintf(stderr, "\t-l size\tlisten backlog of the unix server. default: %d\n", DEFAULT_NOTIFY_LISTEN_BACKLOG);
 	fprintf(stderr, "\t-r size\tring buffer size. default: %d\n", DEFAULT_RING_BUFFER_SIZE);
 }
@@ -339,40 +378,40 @@ int main(int argc, char *argv[])
 	struct notify notify;
 	pthread_t notify_thid;
 	ring_buffer *notify_chn = NULL;
-	uint32_t last_now_a;
-	uint32_t last_now_b;
-	uint32_t now;
-	uint32_t addr;
-	uint32_t next_gen;
+	uint32_t last_now_a, last_now_b, last_now_c, last_now_d, now, addr, next_gen;
 	khint_t key;
 	int32_t rb_size;
-	uint32_t threshold;
-	uint32_t burst;
-	uint32_t cleanup_interval;
-	uint32_t detection_interval;
-	struct counter_info *info;
+	uint32_t pkts_threshold, bytes_threshold, burst, pkts_cleanup_interval, \
+		bytes_cleanup_interval, pkt_detection_interval, bytes_detection_interval;
+	struct pkt_counter *info;
 	int sock = -1;
 	int kq = -1;
 	int rc = 1;
 	int opt;
 
-	detection_interval = DEFAULT_DETECTION_INTERVAL;
-	threshold = DEFAULT_THRESHOLD;
+	pkt_detection_interval = DEFAULT_PKTS_DETECTION_INTERVAL;
+	bytes_detection_interval = DEFAULT_BYTES_DETECTION_INTERVAL;
+	pkts_threshold = DEFAULT_PKTS_THRESHOLD;
+	bytes_threshold = DEFAULT_BYTES_THRESHOLD;
 	notify.backlog = DEFAULT_NOTIFY_LISTEN_BACKLOG;
 	rb_size = DEFAULT_RING_BUFFER_SIZE;
 	burst = DEFAULT_BURST;
-	cleanup_interval = DEFAULT_CLEANUP_INTERVAL;
+	pkts_cleanup_interval = DEFAULT_PKTS_CLEANUP_INTERVAL;
+	bytes_cleanup_interval = DEFAULT_BYTES_CLEANUP_INTERVAL;
 
-	while ((opt = getopt(argc, argv, "t:b:c:d:l:r:h")) != -1) {
+	while ((opt = getopt(argc, argv, "t:b:s:c:e:d:n:l:r:h")) != -1) {
 		switch (opt) {
 		case 't':
-			threshold = atoi(optarg);
-			if (threshold < 1) {
+			pkts_threshold = atoi(optarg);
+			if (pkts_threshold < 1) {
 				fprintf(stderr, "invalid threshold, should be a positive number, got %s\n", optarg);
 				return 1;
 			}
 			break;
 		case 'b':
+			bytes_threshold = atoi(optarg);
+			break;
+		case 's':
 			burst = atoi(optarg);
 			if (burst < 1) {
 				fprintf(stderr, "invalid burst, should be a positive number, got %s\n", optarg);
@@ -380,16 +419,30 @@ int main(int argc, char *argv[])
 			}
 			break;
 		case 'c':
-			cleanup_interval = atoi(optarg);
-			if (cleanup_interval < 1) {
-				fprintf(stderr, "invalid cleanup interval, should be a positive number, got %s\n", optarg);
+			pkts_cleanup_interval = atoi(optarg);
+			if (pkts_cleanup_interval < 1) {
+				fprintf(stderr, "invalid packets cleanup interval, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'e':
+			bytes_cleanup_interval = atoi(optarg);
+			if (bytes_cleanup_interval < 1) {
+				fprintf(stderr, "invalid bytes cleanup interval, should be a positive number, got %s\n", optarg);
 				return 1;
 			}
 			break;
 		case 'd':
-			detection_interval = atoi(optarg);
-			if (detection_interval < 1) {
-				fprintf(stderr, "invalid detection interval, should be a positive number, got %s\n", optarg);
+			pkt_detection_interval = atoi(optarg);
+			if (pkt_detection_interval < 1) {
+				fprintf(stderr, "invalid packets detection interval, should be a positive number, got %s\n", optarg);
+				return 1;
+			}
+			break;
+		case 'n':
+			bytes_detection_interval = atoi(optarg);
+			if (bytes_detection_interval < 1) {
+				fprintf(stderr, "invalid bytes detection interval, should be a positive number, got %s\n", optarg);
 				return 1;
 			}
 			break;
@@ -427,8 +480,10 @@ int main(int argc, char *argv[])
 	iface = argv[optind];
 	socket_path = argv[optind + 1];
 
-	detection_interval *= SECOND_NS;
-	cleanup_interval *= SECOND_NS;
+	pkt_detection_interval *= SECOND_NS;
+	bytes_detection_interval *= SECOND_NS;
+	pkts_cleanup_interval *= SECOND_NS;
+	bytes_cleanup_interval *= SECOND_NS;
 
 	sock = socket(AF_UNIX, SOCK_STREAM, 0);
 	if (sock < 0) {
@@ -479,18 +534,10 @@ int main(int argc, char *argv[])
 	}
 
 	nic.peer = &host;
-	nic.monitor = 1;
+	nic.direction = INBOUND;
 
 	host.peer = &nic;
-	host.monitor = 0;
-
-	fprintf(stderr, "netmap filter running on %s\n", argv[1]);
-	fprintf(stderr, "nic: %d nic rx rings, %d tx rings, memsize %ldKB\n",
-		nic.port->req.nr_rx_rings, nic.port->req.nr_tx_rings,
-		nic.port->memsize / 1024);
-	fprintf(stderr, "host: %d rx rings, %d tx rings, memsize %ldKB\n",
-		host.port->req.nr_rx_rings, host.port->req.nr_tx_rings,
-		host.port->memsize / 1024);
+	host.direction = OUTBOUND;
 
 	nf = (nmfilter *)malloc(sizeof(nmfilter));
 	if (!nf) {
@@ -500,8 +547,10 @@ int main(int argc, char *argv[])
 
 	memset(nf, 0, sizeof(nmfilter));
 
-	nf->counters = ip_counters_init();
-	nf->detection_threshold = threshold;
+	nf->pkts = pkt_counters_init();
+	nf->bytes = bytes_counters_init();
+	nf->pkt_detection_threshold = pkts_threshold;
+	nf->bytes_detection_threshold = bytes_threshold;
 	
 	struct kevent ev[4];
 
@@ -562,7 +611,7 @@ int main(int argc, char *argv[])
 	int T_CLEANUP = timing_register(tctx, "cleanup");
 #endif // DEBUG_PERF
 
-	last_now_a = last_now_b = now = now_ns();
+	last_now_a = last_now_b = last_now_c = last_now_d = now = now_ns();
 
 	while (!stop) {
 		int n = kevent(kq, NULL, 0, ev, 4, NULL);
@@ -607,18 +656,18 @@ int main(int argc, char *argv[])
 			}
 		}
 
-		if ((now - last_now_a) > detection_interval) {
+		if ((now - last_now_a) > pkt_detection_interval) {
 #ifdef DEBUG_PERF
 			timing_start(tctx, T_THRESHOLD_CHECK);
 #endif // DEBUG_PERF
 			last_now_a = now;
 			next_gen = nf->generation + 1;
-			kh_foreach(nf->counters, key) {
-				info = &kh_val(nf->counters, key);
+			kh_foreach(nf->pkts, key) {
+				info = &kh_val(nf->pkts, key);
 				if (nf->generation == info->generation && \
-					info->counter > nf->detection_threshold) {
+					info->counter > nf->pkt_detection_threshold) {
 
-					addr = kh_key(nf->counters, key);
+					addr = kh_key(nf->pkts, key);
 					ring_buffer_write(nf->notify_queue, &addr);
 				} else if (info->counter) {
 					info->generation = next_gen;
@@ -629,16 +678,29 @@ int main(int argc, char *argv[])
 #ifdef DEBUG_PERF
 			timing_end(tctx, T_THRESHOLD_CHECK);
 #endif // DEBUG_PERF
-		} else if ((now - last_now_b) > cleanup_interval) {
+		} else if ((now - last_now_b) > pkts_cleanup_interval) {
 #ifdef DEBUG_PERF
 			timing_start(tctx, T_CLEANUP);
 #endif // DEBUG_PERF
 			last_now_b = now;
-			ip_counters_m_clear(nf->counters);
+			pkt_counters_m_clear(nf->pkts);
 			nf->generation = 0;
 #ifdef DEBUG_PERF
 			timing_end(tctx, T_CLEANUP);
 #endif // DEBUG_PERF
+		}
+
+		if ((now - last_now_c) > bytes_detection_interval) {
+			last_now_c = now;
+			kh_foreach(nf->bytes, key) {
+				if (kh_val(nf->bytes, key) > nf->bytes_detection_threshold) {
+					addr = kh_key(nf->bytes, key);
+					ring_buffer_write(nf->notify_queue, &addr);
+				}
+			}
+		} else if ((now - last_now_d) > bytes_cleanup_interval) {
+			last_now_d = now;
+			bytes_counters_clear(nf->bytes);
 		}
 	}
 
@@ -654,8 +716,10 @@ int main(int argc, char *argv[])
 
 exit:
 	if (nf) {
-		if (nf->counters)
-			ip_counters_destroy(nf->counters);
+		if (nf->pkts)
+			pkt_counters_destroy(nf->pkts);
+		if (nf->bytes)
+			bytes_counters_destroy(nf->bytes);
 		free(nf);
 	}
 	if (nic.port) {
